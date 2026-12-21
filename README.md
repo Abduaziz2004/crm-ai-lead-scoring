@@ -9,8 +9,8 @@
 ![FastAPI](https://img.shields.io/badge/FastAPI-009688?logo=fastapi&logoColor=white)
 ![scikit-learn](https://img.shields.io/badge/scikit--learn-F7931E?logo=scikitlearn&logoColor=white)
 ![Docker](https://img.shields.io/badge/Docker-ready-2496ED?logo=docker&logoColor=white)
-![Tests](https://img.shields.io/badge/tests-23%20passed-brightgreen)
-![Coverage](https://img.shields.io/badge/coverage-96%25-brightgreen)
+![Tests](https://img.shields.io/badge/tests-25%20passed-brightgreen)
+![Coverage](https://img.shields.io/badge/coverage-97%25-brightgreen)
 ![License](https://img.shields.io/badge/license-MIT-blue)
 
 *Explainable lead-scoring microservice: model selection by cross-validation (Logistic Regression vs Gradient Boosting), honest hold-out metrics with a lift table, per-lead factor explanations, CSV in / CSV out, retraining on your own CRM history behind an API key with a quality gate, built-in demo UI.*
@@ -158,7 +158,7 @@ curl -H "X-API-Key: $API_KEY" -F "file=@history.csv" localhost:8000/model/train
 
 ```bash
 pip install -r requirements-dev.txt
-pytest --cov    # 23 ta test, 96% qamrov
+pytest --cov    # 25 ta test, 97% qamrov
 ruff check .
 ```
 

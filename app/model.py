@@ -192,19 +192,26 @@ def save(bundle: ModelBundle, model_dir: Path) -> Path:
 def load_or_train(model_dir: Path) -> ModelBundle:
     path = model_dir / MODEL_FILE
     if path.exists():
-        obj = joblib.load(path)
-        if isinstance(obj, ModelBundle):
-            return obj
+        try:
+            obj = joblib.load(path)
+            if isinstance(obj, ModelBundle):
+                return obj
+        except Exception:  # noqa: BLE001 — buzilgan/eskirgan fayl: qayta o'qitamiz, servis to'xtamaydi
+            pass
     bundle = train()                 # birinchi ishga tushish yoki eski (v1) format
     save(bundle, model_dir)
     return bundle
 
 
 if __name__ == "__main__":
-    from .config import get_settings
+    # MUHIM: `python -m app.model` da bu fayl `__main__` nomi bilan ishlaydi; agar shu yerdagi klass bilan
+    # saqlansak, pickle uni `__main__.ModelBundle` deb yozadi va server uni o'qiy olmaydi.
+    # Shuning uchun modulni o'z nomi bilan qayta import qilamiz.
+    from app import model as m
+    from app.config import get_settings
 
     s = get_settings()
-    b = train(hot_share=s.hot_share, warm_share=s.warm_share)
-    save(b, s.model_dir)
+    b = m.train(hot_share=s.hot_share, warm_share=s.warm_share)
+    m.save(b, s.model_dir)
     print(f"[OK] {b.algorithm}: ROC-AUC {b.metrics['roc_auc']}, top-20% lift x{b.metrics['top20_lift']}, "
           f"CV: {b.cv_scores}")

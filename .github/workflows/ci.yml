@@ -38,4 +38,6 @@ jobs:
           for i in $(seq 1 30); do curl -fs localhost:8000/health && break; sleep 2; done
           curl -fs -X POST localhost:8000/score -H 'Content-Type: application/json' \
             -d '{"source":"referral","industry":"it","company_size":"51-200","pages_visited":9,"time_on_site_min":14,"viewed_pricing":true,"email_opens":4,"response_time_hours":1,"budget_mln":30}' | tee /dev/stderr | grep -q '"tier"'
-          docker logs api
+      - name: Konteyner loglari
+        if: always()
+        run: docker logs api

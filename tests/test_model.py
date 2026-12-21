@@ -87,3 +87,20 @@ def test_clean_features_fills_gaps():
     assert not out.isna().any().any()
     with pytest.raises(DataError, match="bo'sh"):
         clean_features(df.head(0))
+
+
+def test_cli_saved_model_is_loadable_by_server(tmp_path):
+    """`python -m app.model` saqlagan fayl server tomonidan o'qiladi (pickle __main__ muammosi)."""
+    import os
+    import subprocess
+    import sys
+
+    env = {**os.environ, "MODEL_DIR": str(tmp_path)}
+    subprocess.run([sys.executable, "-m", "app.model"], check=True, env=env, capture_output=True)
+    import joblib
+    assert isinstance(joblib.load(tmp_path / model.MODEL_FILE), model.ModelBundle)
+
+
+def test_corrupted_model_file_is_retrained(tmp_path):
+    (tmp_path / model.MODEL_FILE).write_bytes(b"not a pickle")
+    assert isinstance(model.load_or_train(tmp_path), model.ModelBundle)
