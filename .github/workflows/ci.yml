@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ["3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: requirements*.txt
+      - run: pip install -r requirements-dev.txt
+      - run: ruff check .
+      - run: pytest --cov --cov-report=term-missing --cov-fail-under=90
+      - name: Model sifati hisoboti
+        if: matrix.python == '3.12'
+        run: |
+          python -m app.model | tee -a "$GITHUB_STEP_SUMMARY"
+
+  docker:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t lead-scoring .
+      - name: Smoke test
+        run: |
+          docker run -d --name api -p 8000:8000 lead-scoring
+          for i in $(seq 1 30); do curl -fs localhost:8000/health && break; sleep 2; done
+          curl -fs -X POST localhost:8000/score -H 'Content-Type: application/json' \
+            -d '{"source":"referral","industry":"it","company_size":"51-200","pages_visited":9,"time_on_site_min":14,"viewed_pricing":true,"email_opens":4,"response_time_hours":1,"budget_mln":30}' | tee /dev/stderr | grep -q '"tier"'
+          docker logs api

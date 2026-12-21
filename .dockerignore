@@ -1,0 +1,9 @@
+.git
+.github
+models
+tests
+docs
+notebooks
+__pycache__
+.pytest_cache
+.env

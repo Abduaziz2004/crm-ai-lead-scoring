@@ -1,0 +1,16 @@
+# docker compose up -d --build   ->  http://localhost:8000
+services:
+  api:
+    build: .
+    ports:
+      - "8000:8000"
+    environment:
+      API_KEY: ${API_KEY:-}          # o'qitish endpointi uchun; bo'sh bo'lsa o'chiq
+      HOT_SHARE: "0.2"
+      WARM_SHARE: "0.3"
+    volumes:
+      - models:/app/models           # qayta o'qitilgan model konteyner yangilansa ham saqlanadi
+    restart: unless-stopped
+
+volumes:
+  models:

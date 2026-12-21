@@ -1,14 +1,25 @@
 """
 Lid baholash (lead scoring) modeli.
 
-Pipeline:
-    1. Kategorik ustunlar  -> OneHotEncoder
-    2. Sonli ustunlar      -> StandardScaler
-    3. GradientBoostingClassifier — lidning bitimga aylanish ehtimolini bashorat qiladi
+O'qitish jarayoni:
+    1. Ikki nomzod model 5-fold cross-validation bilan solishtiriladi:
+         * Logistic Regression — sodda, barqaror, chiziqli bog'liqliklar uchun
+         * Gradient Boosting  — murakkab (chiziqsiz) qonuniyatlarni topadi
+       Eng yaxshi ROC-AUC bergani tanlanadi (kichik ma'lumotda ko'pincha sodda model yutadi).
+    2. Tanlangan model ajratilgan test to'plamida baholanadi: ROC-AUC, Brier, lift.
+    3. "hot / warm / cold" chegaralari ehtimollar taqsimotidan olinadi:
+       masalan eng yuqori 20% — hot. Shunda menejerlar soni bilan qo'ng'iroqlar soni mos tushadi.
+    4. Model + metama'lumot (versiya, sana, metrikalar) bitta faylga saqlanadi.
 
-Natija 0–100 ball ko'rinishida beriladi va "issiq / iliq / sovuq" toifaga ajratiladi,
-shunda menejer birinchi navbatda eng istiqbolli lidlarga qo'ng'iroq qiladi.
+Har bir bashorat tushuntiriladi: har bir omil "o'rtacha lid" qiymatiga almashtirilganda
+ehtimollik qanchaga o'zgarishi hisoblanadi (model turidan qat'i nazar ishlaydi).
 """
+from __future__ import annotations
+
+import os
+import tempfile
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 
 import joblib
@@ -16,82 +27,184 @@ import numpy as np
 import pandas as pd
 from sklearn.compose import ColumnTransformer
 from sklearn.ensemble import GradientBoostingClassifier
-from sklearn.metrics import classification_report, roc_auc_score
-from sklearn.model_selection import train_test_split
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import brier_score_loss, roc_auc_score
+from sklearn.model_selection import StratifiedKFold, cross_val_score, train_test_split
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
-from .data import generate
+from .data import CATEGORICAL, FEATURES, LABELS, NUMERIC, TARGET, generate
 
-MODEL_PATH = Path(__file__).resolve().parent.parent / "models" / "lead_scoring.joblib"
-
-CATEGORICAL = ["source", "industry", "company_size"]
-NUMERIC = ["pages_visited", "time_on_site_min", "viewed_pricing", "email_opens",
-           "response_time_hours", "budget_mln"]
+MODEL_FILE = "lead_scoring.joblib"
 
 
-def build_pipeline() -> Pipeline:
-    pre = ColumnTransformer([
+def _preprocessor() -> ColumnTransformer:
+    return ColumnTransformer([
         ("cat", OneHotEncoder(handle_unknown="ignore"), CATEGORICAL),
         ("num", StandardScaler(), NUMERIC),
     ])
-    clf = GradientBoostingClassifier(n_estimators=200, max_depth=3, learning_rate=0.05, random_state=42)
-    return Pipeline([("pre", pre), ("clf", clf)])
 
 
-def train(save: bool = True) -> dict:
-    """Modelni o'qitadi, sifatini baholaydi va diskka saqlaydi."""
-    df = generate()
-    X, y = df[CATEGORICAL + NUMERIC], df["converted"]
-    # stratify — train/test'da konversiya ulushi bir xil bo'lishi uchun
+CANDIDATES = {
+    "logistic_regression": lambda: LogisticRegression(max_iter=1000),
+    "gradient_boosting": lambda: GradientBoostingClassifier(
+        n_estimators=150, max_depth=2, learning_rate=0.05, subsample=0.8, random_state=42),
+}
+
+
+def build_pipeline(name: str) -> Pipeline:
+    return Pipeline([("pre", _preprocessor()), ("clf", CANDIDATES[name]())])
+
+
+@dataclass
+class ModelBundle:
+    pipe: Pipeline
+    algorithm: str
+    version: str
+    trained_at: str
+    data_source: str
+    n_rows: int
+    metrics: dict
+    thresholds: dict               # {"hot": p, "warm": p}
+    reference: dict                # "o'rtacha lid" — tushuntirish uchun bazaviy qiymatlar
+    cv_scores: dict = field(default_factory=dict)
+
+    # ---- bashorat ----
+    def predict_proba(self, rows: list[dict] | pd.DataFrame) -> np.ndarray:
+        df = rows if isinstance(rows, pd.DataFrame) else pd.DataFrame(rows)
+        return self.pipe.predict_proba(df[FEATURES])[:, 1]
+
+    def tier(self, p: float) -> str:
+        if p >= self.thresholds["hot"]:
+            return "hot"
+        if p >= self.thresholds["warm"]:
+            return "warm"
+        return "cold"
+
+    def score(self, rows: list[dict]) -> list[dict]:
+        return [{"probability": round(float(p), 3), "score": int(round(p * 100)), "tier": self.tier(p)}
+                for p in self.predict_proba(rows)]
+
+    def explain(self, row: dict, top: int = 5) -> list[dict]:
+        """
+        Omillar hissasi: har bir belgini "o'rtacha lid" qiymatiga almashtirib, ehtimollik
+        qanchaga tushishi/ko'tarilishini o'lchaymiz. Musbat — ballni oshirgan omil.
+        Barcha variantlar bitta predict_proba chaqiruvida hisoblanadi (tez).
+        """
+        variants = [row] + [{**row, f: self.reference[f]} for f in FEATURES]
+        probs = self.predict_proba(variants)
+        base = probs[0]
+        factors = [
+            {"feature": f, "label": LABELS[f], "value": row[f], "impact": round(float(base - p), 3)}
+            for f, p in zip(FEATURES, probs[1:], strict=True)
+        ]
+        factors.sort(key=lambda x: abs(x["impact"]), reverse=True)
+        return [x for x in factors[:top] if abs(x["impact"]) >= 0.005]
+
+    def global_importance(self, sample: pd.DataFrame, top: int = 9) -> list[dict]:
+        """Umumiy ta'sir: har bir omil bo'yicha o'rtacha |hissa| (marketing uchun)."""
+        base = self.predict_proba(sample)
+        out = []
+        for f in FEATURES:
+            alt = sample.copy()
+            alt[f] = self.reference[f]
+            out.append({"feature": f, "label": LABELS[f],
+                        "importance": round(float(np.mean(np.abs(base - self.predict_proba(alt)))), 4)})
+        out.sort(key=lambda x: x["importance"], reverse=True)
+        return out[:top]
+
+    def info(self) -> dict:
+        return {"algorithm": self.algorithm, "version": self.version, "trained_at": self.trained_at,
+                "data_source": self.data_source, "n_rows": self.n_rows, "metrics": self.metrics,
+                "thresholds": {k: round(v, 3) for k, v in self.thresholds.items()}, "cv_roc_auc": self.cv_scores}
+
+
+def _reference(df: pd.DataFrame) -> dict:
+    ref = {c: df[c].mode().iloc[0] for c in CATEGORICAL}
+    ref |= {c: float(df[c].median()) for c in NUMERIC}
+    return ref
+
+
+def _lift_table(y: np.ndarray, p: np.ndarray, buckets: int = 5) -> list[dict]:
+    """Lidlarni ehtimollik bo'yicha 5 guruhga bo'lib, har birida haqiqiy konversiyani ko'rsatadi."""
+    order = np.argsort(-p)
+    groups = np.array_split(order, buckets)
+    base = y.mean()
+    rows = []
+    for i, g in enumerate(groups, 1):
+        rate = float(y[g].mean())
+        rows.append({"segment": f"{(i - 1) * 100 // buckets}–{i * 100 // buckets}%", "conversion": round(rate, 3),
+                     "lift": round(rate / base, 2) if base else 0.0,
+                     "captured": round(float(y[g].sum() / y.sum()), 3) if y.sum() else 0.0})
+    return rows
+
+
+def train(df: pd.DataFrame | None = None, *, hot_share: float = 0.2, warm_share: float = 0.3,
+          data_source: str = "synthetic") -> ModelBundle:
+    """Modelni o'qitadi va baholaydi. df berilmasa — sintetik demo ma'lumot."""
+    if df is None:
+        df = generate()
+    X, y = df[FEATURES], df[TARGET].astype(int)
+
+    # 1) Model tanlash — faqat o'quv qismida cross-validation (test to'plamiga "qaramaymiz")
     X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, stratify=y, random_state=42)
+    cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
+    cv_scores = {name: round(float(cross_val_score(build_pipeline(name), X_train, y_train, cv=cv,
+                                                   scoring="roc_auc").mean()), 3) for name in CANDIDATES}
+    best = max(cv_scores, key=cv_scores.get)
 
-    pipe = build_pipeline().fit(X_train, y_train)
-    proba = pipe.predict_proba(X_test)[:, 1]
+    # 2) Test to'plamida halol baholash
+    pipe = build_pipeline(best).fit(X_train, y_train)
+    p_test = pipe.predict_proba(X_test)[:, 1]
+    y_arr = y_test.to_numpy()
+    lift = _lift_table(y_arr, p_test)
     metrics = {
-        "roc_auc": round(float(roc_auc_score(y_test, proba)), 3),
+        "roc_auc": round(float(roc_auc_score(y_arr, p_test)), 3),
+        "brier": round(float(brier_score_loss(y_arr, p_test)), 3),
         "conversion_rate": round(float(y.mean()), 3),
-        "report": classification_report(y_test, proba > 0.5, output_dict=True, zero_division=0),
+        "top20_lift": lift[0]["lift"],
+        "lift_table": lift,
     }
 
-    if save:
-        MODEL_PATH.parent.mkdir(exist_ok=True)
-        joblib.dump(pipe, MODEL_PATH)
-    return metrics
+    # 3) Yakuniy model barcha ma'lumotda o'qitiladi; chegaralar taqsimotdan olinadi
+    pipe = build_pipeline(best).fit(X, y)
+    p_all = pipe.predict_proba(X)[:, 1]
+    thresholds = {"hot": float(np.quantile(p_all, 1 - hot_share)),
+                  "warm": float(np.quantile(p_all, 1 - hot_share - warm_share))}
+
+    now = datetime.now(UTC)
+    return ModelBundle(pipe=pipe, algorithm=best, version=now.strftime("%Y%m%d-%H%M%S"),
+                       trained_at=now.isoformat(timespec="seconds"), data_source=data_source, n_rows=len(df),
+                       metrics=metrics, thresholds=thresholds, reference=_reference(X), cv_scores=cv_scores)
 
 
-def load() -> Pipeline:
-    if not MODEL_PATH.exists():
-        train()
-    return joblib.load(MODEL_PATH)
+def save(bundle: ModelBundle, model_dir: Path) -> Path:
+    """Atomar saqlash: avval vaqtinchalik faylga, so'ng nomini almashtirish (yarim yozilgan fayl qolmaydi)."""
+    model_dir.mkdir(parents=True, exist_ok=True)
+    target = model_dir / MODEL_FILE
+    fd, tmp = tempfile.mkstemp(dir=model_dir, suffix=".tmp")
+    os.close(fd)
+    joblib.dump(bundle, tmp)
+    os.replace(tmp, target)
+    return target
 
 
-def tier(score: int) -> str:
-    if score >= 70:
-        return "hot"
-    if score >= 40:
-        return "warm"
-    return "cold"
-
-
-def feature_importance(pipe: Pipeline, top: int = 8) -> list[dict]:
-    """Qaysi omillar bashoratga eng ko'p ta'sir qilishini ko'rsatadi (tushuntiriladigan AI)."""
-    names = pipe.named_steps["pre"].get_feature_names_out()
-    imp = pipe.named_steps["clf"].feature_importances_
-    order = np.argsort(imp)[::-1][:top]
-    return [{"feature": names[i].split("__", 1)[1], "importance": round(float(imp[i]), 4)} for i in order]
-
-
-def score(pipe: Pipeline, leads: list[dict]) -> list[dict]:
-    df = pd.DataFrame(leads)[CATEGORICAL + NUMERIC]
-    proba = pipe.predict_proba(df)[:, 1]
-    results = []
-    for p in proba:
-        s = int(round(p * 100))
-        results.append({"probability": round(float(p), 3), "score": s, "tier": tier(s)})
-    return results
+def load_or_train(model_dir: Path) -> ModelBundle:
+    path = model_dir / MODEL_FILE
+    if path.exists():
+        obj = joblib.load(path)
+        if isinstance(obj, ModelBundle):
+            return obj
+    bundle = train()                 # birinchi ishga tushish yoki eski (v1) format
+    save(bundle, model_dir)
+    return bundle
 
 
 if __name__ == "__main__":
-    m = train()
-    print(f"[OK] Model o'qitildi. ROC-AUC: {m['roc_auc']}, umumiy konversiya: {m['conversion_rate']:.1%}")
+    from .config import get_settings
+
+    s = get_settings()
+    b = train(hot_share=s.hot_share, warm_share=s.warm_share)
+    save(b, s.model_dir)
+    print(f"[OK] {b.algorithm}: ROC-AUC {b.metrics['roc_auc']}, top-20% lift x{b.metrics['top20_lift']}, "
+          f"CV: {b.cv_scores}")
